@@ -46,11 +46,11 @@ Launch it by running the following:
   this one. This crate's own tests enable it automatically.
 
 ## TODO
-* [ ] Splitting records into multiple files.
+* [x] Splitting records into multiple files.
     * [x] Basic library implementation
     * [x] Pad contents to a registry-wide constant length.
-    * [ ] Record splitting strategies
-    * [ ] Tests
+    * [x] Record splitting strategies
+    * [x] Tests
     * [x] Command line implementation
 * [ ] Support multiple versions of records.
     * [x] Basic library implementation

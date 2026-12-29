@@ -365,6 +365,99 @@ impl<'a> From<&'a Segment> for SegmentSerde<'a> {
 }
 
 impl Segment {
+    /// Creates a segment of a record, as saved by
+    /// [`Record::write_version`](super::Record::write_version).
+    pub(crate) fn new(file_tag: FragmentFileTagBytes, data: Vec<u8>, last: bool) -> Self {
+        let mut metadata = SegmentMetadata::default();
+
+        metadata.insert_file_tag(file_tag);
+
+        if last {
+            metadata.insert_last();
+        }
+
+        Self {
+            metadata,
+            data: BytesOrAscii(data),
+        }
+    }
+
+    /// Serializes the segment into the plaintext of an encrypted fragment, before it is padded.
+    fn to_plaintext(&self) -> Result<Vec<u8>> {
+        cbor::Value::serialized(self)
+            .map_err(Error::Cbor)?
+            .to_vec()
+            .map_err(Error::Coset)
+    }
+
+    /// Measures the length of the plaintext of an encrypted fragment, before it is padded, that
+    /// holds a segment with `data_length` bytes of data.
+    ///
+    /// This serializes a segment with placeholder contents, assuming that the length depends only on
+    /// the lengths of the file tag and the data, and not on their contents. That holds because both
+    /// are serialized as CBOR byte strings, which store the bytes as they are.
+    /// If it did not hold, [`write_fragment`](Self::write_fragment) could still fail with
+    /// [`Error::SegmentTooLarge`], after the record being overwritten has already been removed.
+    pub(crate) fn plaintext_length(
+        kdf_params: &RegistryConfigKdf,
+        data_length: usize,
+        last: bool,
+    ) -> Result<usize> {
+        let file_tag = vec![0_u8; kdf_params.get_file_tag_length_in_bytes() as usize];
+        let file_tag = FragmentFileTagBytes(BytesOrHexString(file_tag.into()));
+        let segment = Self::new(file_tag, vec![0_u8; data_length], last);
+
+        Ok(segment.to_plaintext()?.len())
+    }
+
+    /// Finds the largest number of data bytes, up to `data_length_limit`, that a segment can hold
+    /// so that its [`plaintext_length`](Self::plaintext_length) does not exceed
+    /// `max_plaintext_length`. Returns `None` if not even an empty segment fits.
+    ///
+    /// This is a binary search, which assumes that adding data never makes the plaintext shorter.
+    /// If that did not hold, the result might not be the largest possible, but it would still fit,
+    /// because only lengths that have been measured to fit are returned.
+    pub(crate) fn max_data_length(
+        kdf_params: &RegistryConfigKdf,
+        max_plaintext_length: u64,
+        last: bool,
+        data_length_limit: usize,
+    ) -> Result<Option<usize>> {
+        let fits = |data_length| -> Result<bool> {
+            let plaintext_length = Self::plaintext_length(kdf_params, data_length, last)?;
+            Ok(plaintext_length as u64 <= max_plaintext_length)
+        };
+        // The plaintext contains the data, so it cannot be shorter.
+        let mut upper_bound = usize::try_from(max_plaintext_length)
+            .unwrap_or(usize::MAX)
+            .min(data_length_limit);
+
+        // Avoid the search when the limit fits, as is the case for records of a single segment.
+        if fits(upper_bound)? {
+            return Ok(Some(upper_bound));
+        }
+
+        if !fits(0)? {
+            return Ok(None);
+        }
+
+        // `lower_bound` has always been measured to fit. Nothing above `upper_bound` fits, assuming
+        // that adding data never makes the plaintext shorter.
+        let mut lower_bound = 0;
+
+        while lower_bound < upper_bound {
+            let middle = lower_bound + (upper_bound - lower_bound).div_ceil(2);
+
+            if fits(middle)? {
+                lower_bound = middle;
+            } else {
+                upper_bound = middle - 1;
+            }
+        }
+
+        Ok(Some(lower_bound))
+    }
+
     #[instrument]
     pub async fn read_fragment_from_stream(
         verifying_keys: &[VerifyingKey],
@@ -533,12 +626,10 @@ impl Segment {
         fragment_key: &FragmentKey,
         encryption_algorithm: Option<&SegmentEncryption>,
     ) -> Result<()> {
-        let output_value = cbor::Value::serialized(self).map_err(Error::Cbor)?;
-
         // Encrypt the fragment data, if an encryption algorithm was provided.
         let output_value = if let Some(encryption) = encryption_algorithm {
             let plaintext = {
-                let mut plaintext = output_value.to_vec().map_err(Error::Coset)?;
+                let mut plaintext = self.to_plaintext()?;
                 let padding_length = u64::try_from(plaintext.len())
                     .ok()
                     .and_then(|plaintext_length| {
@@ -576,7 +667,7 @@ impl Segment {
             cbor::Value::Tag(CoseEncrypt0::TAG, Box::new(untagged))
         } else {
             warn!("Record fragment is being written without encryption! This means that it will not be possible to recover the contents of the record without knowing its key!");
-            output_value
+            cbor::Value::serialized(self).map_err(Error::Cbor)?
         };
 
         // Sign the fragment data, if signing keys were provided.

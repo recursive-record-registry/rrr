@@ -8,13 +8,16 @@ use rrr::{
     },
     error::Error,
     record::{
-        HashRecordPath, LoadRecordOptions, Record, RecordPath, SaveRecordOptions,
+        HashRecordPath, LoadRecordOptions, Record, RecordPath, RecordSplitting, SaveRecordOptions,
         segment::{
             CollisionIndex, FragmentKey, KdfUsageFragmentParameters, RecordParameters,
             RecordVersion, Segment, SegmentEncryption,
         },
     },
-    registry::{ConfigParam, Registry, RegistryConfig, RegistryConfigHash, RegistryConfigKdf},
+    registry::{
+        ConfigParam, ConfigParamTrait, FileNameLengthInBytes, Registry, RegistryConfig,
+        RegistryConfigHash, RegistryConfigKdf,
+    },
     utils::{
         fd_lock::{ReadLock, WriteLock},
         fs::temporary_path,
@@ -28,6 +31,16 @@ use std::{
 
 /// A config with cheap password hashing, and a random root predecessor nonce of the given length.
 fn config(succession_nonce_length_in_bytes: u64) -> RegistryConfig {
+    config_with_file_name_length(
+        succession_nonce_length_in_bytes,
+        FileNameLengthInBytes::RECOMMENDED,
+    )
+}
+
+fn config_with_file_name_length(
+    succession_nonce_length_in_bytes: u64,
+    file_name_length_in_bytes: u64,
+) -> RegistryConfig {
     let mut argon2_params = Argon2Params::default();
     argon2_params.m_cost = 64;
     argon2_params.t_cost = 1;
@@ -40,6 +53,7 @@ fn config(succession_nonce_length_in_bytes: u64) -> RegistryConfig {
         kdf: RegistryConfigKdf::builder()
             .with_algorithm(KdfAlgorithm::Hkdf(Default::default()))
             .with_succession_nonce_length_in_bytes(succession_nonce_length_in_bytes)
+            .with_file_name_length_in_bytes(file_name_length_in_bytes)
             .build_with_random_root_predecessor_nonce(rand::rng())
             .unwrap(),
         verifying_keys: vec![],
@@ -256,7 +270,7 @@ async fn save(
     registry: &mut Registry<WriteLock>,
     data: &[u8],
     max_collision_resolution_attempts: u64,
-    split_at: &[usize],
+    splitting: RecordSplitting<'_>,
     encryption: Option<&SegmentEncryption>,
     overwrite: bool,
 ) -> rrr::error::Result<CollisionIndex> {
@@ -266,7 +280,7 @@ async fn save(
             &record(data),
             RecordVersion(0),
             SaveRecordOptions {
-                split_at,
+                splitting,
                 max_collision_resolution_attempts,
                 overwrite,
                 ..SaveRecordOptions::new(&[], encryption)
@@ -307,7 +321,7 @@ async fn save_record_overwrites_same_version() {
             &mut registry,
             b"previous record",
             0,
-            &[4, 8],
+            RecordSplitting::AtDataOffsets(&[4, 8]),
             encryption.as_ref(),
             false,
         )
@@ -320,7 +334,7 @@ async fn save_record_overwrites_same_version() {
             &mut registry,
             b"new record",
             0,
-            &[],
+            RecordSplitting::AtDataOffsets(&[]),
             encryption.as_ref(),
             true,
         )
@@ -340,10 +354,25 @@ async fn save_record_without_overwrite_keeps_existing_record() {
         .await
         .unwrap();
 
-    save(&mut registry, b"previous record", 0, &[], None, false)
-        .await
-        .unwrap();
-    let result = save(&mut registry, b"new record", 0, &[], None, false).await;
+    save(
+        &mut registry,
+        b"previous record",
+        0,
+        RecordSplitting::AtDataOffsets(&[]),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let result = save(
+        &mut registry,
+        b"new record",
+        0,
+        RecordSplitting::AtDataOffsets(&[]),
+        None,
+        false,
+    )
+    .await;
 
     assert!(
         matches!(result, Err(Error::CollisionResolutionFailed)),
@@ -360,9 +389,16 @@ async fn fragment_of_another_record(encryption: Option<&SegmentEncryption>) -> V
         .await
         .unwrap();
 
-    save(&mut registry, b"another record", 0, &[], encryption, false)
-        .await
-        .unwrap();
+    save(
+        &mut registry,
+        b"another record",
+        0,
+        RecordSplitting::AtDataOffsets(&[]),
+        encryption,
+        false,
+    )
+    .await
+    .unwrap();
 
     let records_path =
         Registry::<ReadLock>::get_records_directory_from_registry_directory(&registry_path);
@@ -374,6 +410,12 @@ async fn fragment_of_another_record(encryption: Option<&SegmentEncryption>) -> V
 
 /// Returns the key and path of the record's first fragment with collision index 0.
 async fn first_fragment(registry: &Registry<WriteLock>) -> (FragmentKey, PathBuf) {
+    fragment(registry, 0).await
+}
+
+/// Returns the key and path of the record's fragment with collision index 0 and the given segment
+/// index.
+async fn fragment(registry: &Registry<WriteLock>, segment_index: u64) -> (FragmentKey, PathBuf) {
     let fragment_key = FragmentKey {
         hashed_record_key: RecordPath::default()
             .hash_record_path(registry)
@@ -384,7 +426,7 @@ async fn first_fragment(registry: &Registry<WriteLock>) -> (FragmentKey, PathBuf
                 version: RecordVersion(0),
                 collision_index: CollisionIndex(0),
             },
-            segment_index: 0.into(),
+            segment_index: segment_index.into(),
         },
     };
     let fragment_path = registry.get_fragment_path(
@@ -421,9 +463,16 @@ async fn save_record_overwrite_keeps_colliding_fragments_of_other_records() {
 
         // The previous record ends up under collision index 1, and so must the new one.
         for data in [&b"previous record"[..], b"new record"] {
-            let collision_index = save(&mut registry, data, 1, &[], encryption.as_ref(), true)
-                .await
-                .unwrap();
+            let collision_index = save(
+                &mut registry,
+                data,
+                1,
+                RecordSplitting::AtDataOffsets(&[]),
+                encryption.as_ref(),
+                true,
+            )
+            .await
+            .unwrap();
             assert_eq!(collision_index, CollisionIndex(1));
             assert_eq!(load(&registry, 1).await, data);
             assert_eq!(std::fs::read(&colliding_path).unwrap(), colliding_file);
@@ -443,7 +492,15 @@ async fn save_record_overwrite_fails_on_invalid_fragment() {
     let (_, invalid_path) = first_fragment(&registry).await;
     std::fs::write(&invalid_path, b"not a fragment").unwrap();
 
-    let result = save(&mut registry, b"new record", 1, &[], None, true).await;
+    let result = save(
+        &mut registry,
+        b"new record",
+        1,
+        RecordSplitting::AtDataOffsets(&[]),
+        None,
+        true,
+    )
+    .await;
 
     assert!(matches!(result, Err(Error::Coset(_))), "{result:?}");
     assert_eq!(std::fs::read(&invalid_path).unwrap(), b"not a fragment");
@@ -451,7 +508,7 @@ async fn save_record_overwrite_fails_on_invalid_fragment() {
 }
 
 #[tokio::test]
-async fn save_record_failure_leaves_no_fragments() {
+async fn save_record_rejects_oversized_segments_before_writing() {
     let registry_dir = tempfile::tempdir().unwrap();
     let registry_path = registry_dir.path().to_path_buf();
     let mut registry = Registry::create(registry_path.clone(), config(32), false)
@@ -463,14 +520,26 @@ async fn save_record_failure_leaves_no_fragments() {
         padding_to_bytes,
     };
 
-    // The first segment fits, and is written before the second one turns out not to.
+    save(
+        &mut registry,
+        b"previous record",
+        0,
+        RecordSplitting::AtDataOffsets(&[]),
+        Some(&encryption(256)),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // The first segment fits, but the second one does not. Nothing may be written, and the
+    // previous record may not be removed.
     let result = save(
         &mut registry,
         &data,
         0,
-        &[10],
+        RecordSplitting::AtDataOffsets(&[10]),
         Some(&encryption(256)),
-        false,
+        true,
     )
     .await;
 
@@ -478,21 +547,329 @@ async fn save_record_failure_leaves_no_fragments() {
         matches!(result, Err(Error::SegmentTooLarge { .. })),
         "{result:?}"
     );
-    assert_eq!(fragment_count(&registry_path), 0);
+    assert_eq!(fragment_count(&registry_path), 1);
+    assert_eq!(load(&registry, 0).await, b"previous record");
 
-    // The save can be retried without overwriting, and without any further collision indices.
     let collision_index = save(
         &mut registry,
         &data,
         0,
-        &[10],
+        RecordSplitting::AtDataOffsets(&[10]),
         Some(&encryption(2048)),
-        false,
+        true,
     )
     .await
     .unwrap();
     assert_eq!(collision_index, CollisionIndex(0));
     assert_eq!(load(&registry, 0).await, data);
+}
+
+/// Creates a link at `link` to a path that does not exist.
+#[cfg(unix)]
+fn create_dangling_link(link: &Path) {
+    std::os::unix::fs::symlink(link.with_extension("missing"), link).unwrap();
+}
+
+/// Creates a link at `link` to a path that does not exist.
+///
+/// This is a directory junction, because creating symbolic links requires a privilege on Windows.
+#[cfg(windows)]
+fn create_dangling_link(link: &Path) {
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(link.with_extension("missing"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn remove_dangling_link(link: &Path) {
+    #[cfg(unix)]
+    std::fs::remove_file(link).unwrap();
+    // Junctions are removed like directories.
+    #[cfg(windows)]
+    std::fs::remove_dir(link).unwrap();
+}
+
+#[tokio::test]
+async fn save_record_failure_leaves_no_fragments() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let registry_path = registry_dir.path().to_path_buf();
+    let mut registry = Registry::create(registry_path.clone(), config(32), false)
+        .await
+        .unwrap();
+
+    // A dangling link does not count as a collision, but the second fragment cannot be created in
+    // its place. The first fragment is written before that turns out.
+    let (_, second_fragment_path) = fragment(&registry, 1).await;
+    create_dangling_link(&second_fragment_path);
+
+    let result = save(
+        &mut registry,
+        b"new record",
+        0,
+        RecordSplitting::AtDataOffsets(&[3]),
+        None,
+        false,
+    )
+    .await;
+
+    assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+    // Only the link is left.
+    assert_eq!(fragment_count(&registry_path), 1);
+    assert!(!first_fragment(&registry).await.1.exists());
+
+    remove_dangling_link(&second_fragment_path);
+
+    // The save can be retried without any further collision indices.
+    let collision_index = save(
+        &mut registry,
+        b"new record",
+        0,
+        RecordSplitting::AtDataOffsets(&[3]),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(collision_index, CollisionIndex(0));
+    assert_eq!(load(&registry, 0).await, b"new record");
+}
+
+/// Returns the sizes of the segments that the record at the root of the registry was saved in.
+async fn segment_sizes(registry: &Registry<WriteLock>) -> Vec<usize> {
+    registry
+        .load_record(
+            &RecordPath::default(),
+            RecordVersion(0),
+            LoadRecordOptions::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .segments
+        .iter()
+        .map(|segment| segment.segment_bytes)
+        .collect()
+}
+
+/// Returns the length of the serialized record, and the offset of its data within it.
+fn serialized_record_layout(data: &[u8]) -> (usize, usize) {
+    let mut serialized = Vec::new();
+    coset::cbor::into_writer(&record(data), &mut serialized).unwrap();
+    assert!(serialized.ends_with(data));
+    (serialized.len(), serialized.len() - data.len())
+}
+
+#[tokio::test]
+async fn save_record_splits_at_data_offsets() {
+    let data = b"0123456789";
+    let (_, data_start) = serialized_record_layout(data);
+    let cases: [(&[usize], Vec<usize>); 4] = [
+        (&[], vec![data_start + 10]),
+        (&[3, 7], vec![data_start + 3, 4, 3]),
+        // Empty segments are allowed.
+        (&[0, 10], vec![data_start, 10, 0]),
+        (&[5, 5], vec![data_start + 5, 0, 5]),
+    ];
+
+    for encryption in encryptions() {
+        for (data_offsets, expected_segment_sizes) in &cases {
+            let registry_dir = tempfile::tempdir().unwrap();
+            let registry_path = registry_dir.path().to_path_buf();
+            let mut registry = Registry::create(registry_path.clone(), config(32), false)
+                .await
+                .unwrap();
+
+            save(
+                &mut registry,
+                data,
+                0,
+                RecordSplitting::AtDataOffsets(data_offsets),
+                encryption.as_ref(),
+                false,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(&segment_sizes(&registry).await, expected_segment_sizes);
+            assert_eq!(load(&registry, 0).await, data);
+            assert_eq!(fragment_count(&registry_path), expected_segment_sizes.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn save_record_rejects_invalid_data_offsets() {
+    let cases: [(&[usize], &str); 5] = [
+        (&[5, 3], "must be non-decreasing, but 5 is followed by 3"),
+        (&[2, 7, 6], "must be non-decreasing, but 7 is followed by 6"),
+        // The last offset is within the data, even though a previous one is not.
+        (&[11, 3], "must be non-decreasing, but 11 is followed by 3"),
+        (&[11], "11 exceeds the data length of 10"),
+        (&[3, 11], "11 exceeds the data length of 10"),
+    ];
+
+    for (data_offsets, expected_message) in cases {
+        let registry_dir = tempfile::tempdir().unwrap();
+        let registry_path = registry_dir.path().to_path_buf();
+        let mut registry = Registry::create(registry_path.clone(), config(32), false)
+            .await
+            .unwrap();
+
+        save(
+            &mut registry,
+            b"previous record",
+            0,
+            RecordSplitting::AtDataOffsets(&[]),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        // The previous record may not be removed.
+        let result = save(
+            &mut registry,
+            b"0123456789",
+            0,
+            RecordSplitting::AtDataOffsets(data_offsets),
+            None,
+            true,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(Error::InvalidParameter(error))
+                    if error.label == "splitting"
+                        && error.source.to_string().contains(expected_message)
+            ),
+            "{data_offsets:?}: {result:?}"
+        );
+        assert_eq!(load(&registry, 0).await, b"previous record");
+        assert_eq!(fragment_count(&registry_path), 1);
+    }
+}
+
+#[tokio::test]
+async fn save_record_fill_splits_encrypted_records_to_fit_padding() {
+    for padding_to_bytes in [256, 1024] {
+        let encryption = SegmentEncryption {
+            algorithm: EncryptionAlgorithm::Aes256GcmSiv,
+            padding_to_bytes,
+        };
+
+        for data_length in [0, 1, 200, 1000, 5000, 70_000] {
+            let registry_dir = tempfile::tempdir().unwrap();
+            let registry_path = registry_dir.path().to_path_buf();
+            let mut registry = Registry::create(registry_path.clone(), config(32), false)
+                .await
+                .unwrap();
+            let data = (0..data_length).map(|i| i as u8).collect::<Vec<_>>();
+
+            save(
+                &mut registry,
+                &data,
+                0,
+                RecordSplitting::Fill,
+                Some(&encryption),
+                false,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(load(&registry, 0).await, data);
+
+            let segment_sizes = segment_sizes(&registry).await;
+            let (serialized_length, _) = serialized_record_layout(&data);
+            assert_eq!(segment_sizes.iter().sum::<usize>(), serialized_length);
+            assert!(
+                segment_sizes.iter().all(|&size| size > 0),
+                "{segment_sizes:?}"
+            );
+            assert_eq!(fragment_count(&registry_path), segment_sizes.len());
+
+            // All fragments are padded to the same length.
+            let records_path =
+                Registry::<ReadLock>::get_records_directory_from_registry_directory(&registry_path);
+            let fragment_lengths = std::fs::read_dir(records_path)
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .collect::<Vec<_>>();
+            assert!(
+                fragment_lengths.windows(2).all(|pair| pair[0] == pair[1]),
+                "{fragment_lengths:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn save_record_resolves_collisions_between_segments_of_the_same_record() {
+    let encryption = SegmentEncryption {
+        algorithm: EncryptionAlgorithm::Aes256GcmSiv,
+        padding_to_bytes: 256,
+    };
+    // Split into about 17 segments. With only 256 possible file names, about 4 in 10 collision
+    // indices make some of the segments collide with each other.
+    let data = [b'x'; 3500];
+    let max_collision_resolution_attempts = 100;
+
+    for overwrite in [false, true] {
+        let mut collisions_resolved = 0;
+
+        for _ in 0..20 {
+            let registry_dir = tempfile::tempdir().unwrap();
+            let registry_path = registry_dir.path().to_path_buf();
+            let mut registry = Registry::create(
+                registry_path.clone(),
+                config_with_file_name_length(32, 1),
+                false,
+            )
+            .await
+            .unwrap();
+
+            let collision_index = save(
+                &mut registry,
+                &data,
+                max_collision_resolution_attempts,
+                RecordSplitting::Fill,
+                Some(&encryption),
+                overwrite,
+            )
+            .await
+            .unwrap();
+            // The registry is otherwise empty, so these are the only collisions possible.
+            collisions_resolved += *collision_index;
+
+            assert_eq!(
+                load(&registry, max_collision_resolution_attempts).await,
+                data
+            );
+        }
+
+        assert!(collisions_resolved > 0);
+    }
+}
+
+#[tokio::test]
+async fn save_record_fill_saves_unencrypted_records_as_single_segment() {
+    let registry_dir = tempfile::tempdir().unwrap();
+    let registry_path = registry_dir.path().to_path_buf();
+    let mut registry = Registry::create(registry_path.clone(), config(32), false)
+        .await
+        .unwrap();
+    let data = vec![b'x'; 70_000];
+
+    save(&mut registry, &data, 0, RecordSplitting::Fill, None, false)
+        .await
+        .unwrap();
+
+    assert_eq!(load(&registry, 0).await, data);
+    assert_eq!(fragment_count(&registry_path), 1);
 }
 
 /// Splits an unsigned, encrypted fragment file into its COSE_Encrypt0 structure.
@@ -533,9 +910,16 @@ async fn fragments_are_encrypted_with_aes_256_gcm_siv() {
         padding_to_bytes: 1024,
     };
 
-    save(&mut registry, b"data", 0, &[], Some(&encryption), false)
-        .await
-        .unwrap();
+    save(
+        &mut registry,
+        b"data",
+        0,
+        RecordSplitting::AtDataOffsets(&[]),
+        Some(&encryption),
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(load(&registry, 0).await, b"data");
 
     // AES-GCM-SIV has no registered COSE algorithm identifier, so a private-use value is written.

@@ -8,7 +8,8 @@ use super::segment::SegmentEncryption;
 /// Readers only find records saved within their own number of attempts, so records should not be
 /// saved with more attempts than readers are expected to use.
 /// This value is conservative for registries with fragment file names of recommended length.
-/// A higher value may be necessary for registries with short fragment file names.
+/// A higher value may be necessary for registries with short fragment file names, especially when
+/// records are split into many segments, whose file names must not collide with each other either.
 pub const DEFAULT_MAX_COLLISION_RESOLUTION_ATTEMPTS: u64 = 4;
 
 /// The default for `max_version_lookahead`, used when searching for record versions.
@@ -65,6 +66,28 @@ impl From<ListRecordVersionsOptions> for LoadRecordOptions {
     }
 }
 
+/// How a record is split into segments when it is saved, see [`SaveRecordOptions::splitting`].
+///
+/// Each segment is saved as a separate fragment. When fragments are encrypted, every segment must
+/// fit within [`SegmentEncryption::padding_to_bytes`], or saving fails with
+/// [`Error::SegmentTooLarge`](crate::error::Error::SegmentTooLarge).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecordSplitting<'a> {
+    /// Split the record into as few segments as possible.
+    ///
+    /// When fragments are encrypted, every segment holds as much of the record as fits within
+    /// [`SegmentEncryption::padding_to_bytes`], except for the last one or two, which hold the rest.
+    /// Unencrypted records are saved as a single segment, because their fragments are not padded.
+    #[default]
+    Fill,
+    /// Split the record at the given offsets into its [`data`](super::Record::data), in
+    /// non-decreasing order. The first segment also holds the record's metadata.
+    ///
+    /// For example, `AtDataOffsets(&[3, 7])` saves the data bytes `0..3`, `3..7` and `7..` in three
+    /// separate segments. If no offsets are given, the record is saved as a single segment.
+    AtDataOffsets(&'a [usize]),
+}
+
 /// Options for saving a version of a record, see
 /// [`Registry::save_record`](crate::registry::Registry::save_record).
 ///
@@ -90,9 +113,8 @@ pub struct SaveRecordOptions<'a> {
     /// How to encrypt the record's fragments.
     /// If `None`, the fragments are not encrypted.
     pub encryption: Option<&'a SegmentEncryption>,
-    /// The offsets in the serialized record at which it is split into segments, in non-decreasing
-    /// order. If empty, the record is saved as a single segment.
-    pub split_at: &'a [usize],
+    /// How the record is split into segments, each of which is saved as a separate fragment.
+    pub splitting: RecordSplitting<'a>,
     /// The highest collision index to try, see
     /// [`CollisionIndex`](super::segment::CollisionIndex) and
     /// [`DEFAULT_MAX_COLLISION_RESOLUTION_ATTEMPTS`].
@@ -103,12 +125,13 @@ pub struct SaveRecordOptions<'a> {
 
 impl<'a> SaveRecordOptions<'a> {
     /// Creates options that sign and encrypt fragments as specified, and leave the rest at their
-    /// defaults: no splitting, [`DEFAULT_MAX_COLLISION_RESOLUTION_ATTEMPTS`], and no overwriting.
+    /// defaults: [`RecordSplitting::Fill`], [`DEFAULT_MAX_COLLISION_RESOLUTION_ATTEMPTS`], and no
+    /// overwriting.
     pub fn new(signing_keys: &'a [SigningKey], encryption: Option<&'a SegmentEncryption>) -> Self {
         Self {
             signing_keys,
             encryption,
-            split_at: &[],
+            splitting: RecordSplitting::default(),
             max_collision_resolution_attempts: DEFAULT_MAX_COLLISION_RESOLUTION_ATTEMPTS,
             overwrite: false,
         }

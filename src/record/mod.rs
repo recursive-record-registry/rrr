@@ -1,7 +1,7 @@
 use crate::cbor::{self, TAG_RRR_RECORD};
 use crate::crypto::encryption::EncryptionAlgorithm;
-use crate::error::{Error, IoResultExt, Result};
-use crate::registry::Registry;
+use crate::error::{Error, GenericError, InvalidParameterError, IoResultExt, Result};
+use crate::registry::{Registry, RegistryConfigKdf};
 use crate::utils::fd_lock::{FileLock, WriteLock};
 use crate::utils::serde::{BytesOrAscii, BytesOrHexString, Secret};
 use async_fd_lock::LockWrite;
@@ -21,9 +21,10 @@ use proptest::{
 };
 use segment::{
     CollisionIndex, FragmentFileNameBytes, FragmentKey, KdfUsageFragmentParameters,
-    RecordParameters, RecordVersion, Segment, SegmentMetadata,
+    RecordParameters, RecordVersion, Segment, SegmentEncryption,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::iter;
 use std::ops::{Deref, DerefMut};
@@ -193,6 +194,11 @@ impl Arbitrary for RecordMetadata {
 
 pub type RecordData = BytesOrAscii<Vec<u8>, 32>;
 
+/// The serialized form of a [`Record`].
+///
+/// The data must remain the last item, serialized as a byte string of definite length, so that the
+/// serialized record ends with the data. [`RecordSplitting::AtDataOffsets`] relies on that to locate
+/// the data within the serialized record.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RecordSerde<'a>(Cow<'a, RecordMetadata>, Cow<'a, RecordData>);
 
@@ -528,6 +534,110 @@ impl Record {
         Ok(())
     }
 
+    /// Computes the sizes of the segments that the serialized record, `serialized_record`, is split
+    /// into, and checks that every segment fits into its fragment.
+    fn segment_sizes(
+        &self,
+        serialized_record: &[u8],
+        kdf_params: &RegistryConfigKdf,
+        splitting: RecordSplitting,
+        encryption: Option<&SegmentEncryption>,
+    ) -> Result<Vec<usize>> {
+        let invalid_splitting = |message: String| {
+            Error::from(InvalidParameterError {
+                label: "splitting",
+                source: Box::new(GenericError::from(message)),
+            })
+        };
+        let serialized_length = serialized_record.len();
+        let segment_sizes = match splitting {
+            RecordSplitting::AtDataOffsets(data_offsets) => {
+                // This assumes that the serialized record ends with the data, see `RecordSerde`.
+                // If it did not, the record would be split at wrong offsets, but it could still be
+                // read, because the segments are joined back together before deserialization.
+                debug_assert!(serialized_record.ends_with(&self.data));
+                let data_start = serialized_length - self.data.len();
+
+                if let Some((a, b)) = data_offsets.iter().tuple_windows().find(|(a, b)| a > b) {
+                    return Err(invalid_splitting(format!(
+                        "data offsets must be non-decreasing, but {a} is followed by {b}"
+                    )));
+                }
+
+                if let Some(&last) = data_offsets.last()
+                    && last > self.data.len()
+                {
+                    return Err(invalid_splitting(format!(
+                        "data offset {last} exceeds the data length of {}",
+                        self.data.len()
+                    )));
+                }
+
+                iter::once(0)
+                    .chain(data_offsets.iter().map(|offset| data_start + offset))
+                    .chain(iter::once(serialized_length))
+                    .tuple_windows()
+                    .map(|(a, b)| b - a)
+                    .collect::<Vec<_>>()
+            }
+            RecordSplitting::Fill => match encryption {
+                None => vec![serialized_length],
+                Some(SegmentEncryption {
+                    padding_to_bytes, ..
+                }) => {
+                    let max_size = |last| -> Result<usize> {
+                        match Segment::max_data_length(
+                            kdf_params,
+                            *padding_to_bytes,
+                            last,
+                            serialized_length,
+                        )? {
+                            Some(max_size @ 1..) => Ok(max_size),
+                            Some(0) | None => Err(Error::SegmentTooLarge {
+                                length: Segment::plaintext_length(kdf_params, 1, last)? as u64,
+                                max_length: *padding_to_bytes,
+                            }),
+                        }
+                    };
+                    // The last segment has less space for data, because it is marked as the last.
+                    let max_size_last = max_size(true)?;
+                    let max_size_not_last = max_size(false)?;
+                    let mut segment_sizes = Vec::new();
+                    let mut remaining = serialized_length;
+
+                    while remaining > max_size_last {
+                        // Leave at least one byte for the last segment, so that it is never empty.
+                        let segment_size = max_size_not_last.min(remaining - 1);
+                        segment_sizes.push(segment_size);
+                        remaining -= segment_size;
+                    }
+
+                    segment_sizes.push(remaining);
+                    segment_sizes
+                }
+            },
+        };
+
+        // Check that the segments fit before anything is written or removed.
+        if let Some(encryption) = encryption {
+            let last_index = segment_sizes.len() - 1;
+
+            for (index, &segment_size) in segment_sizes.iter().enumerate() {
+                let length =
+                    Segment::plaintext_length(kdf_params, segment_size, index == last_index)?;
+
+                if length as u64 > encryption.padding_to_bytes {
+                    return Err(Error::SegmentTooLarge {
+                        length: length as u64,
+                        max_length: encryption.padding_to_bytes,
+                    });
+                }
+            }
+        }
+
+        Ok(segment_sizes)
+    }
+
     /// See [`Registry::save_record`].
     #[instrument(level = Level::TRACE, ret, err)]
     pub async fn write_version(
@@ -540,7 +650,7 @@ impl Record {
         let SaveRecordOptions {
             signing_keys,
             encryption,
-            split_at, // TODO: Should be generated from the serialized record length.
+            splitting,
             max_collision_resolution_attempts,
             overwrite,
         } = options;
@@ -548,32 +658,8 @@ impl Record {
         let mut data_buffer = Vec::<u8>::new();
         coset::cbor::into_writer(&self, &mut data_buffer).map_err(Error::CborSer)?;
 
-        let segment_sizes = {
-            let mut segment_sizes = Vec::<usize>::new();
-
-            segment_sizes.reserve_exact(split_at.len() + 1);
-
-            for (a, b) in std::iter::once(0)
-                .chain(split_at.iter().copied())
-                .tuple_windows()
-            {
-                let Some(segment_size) = b.checked_sub(a) else {
-                    panic!("`split_at` must be non-decreasing");
-                };
-                segment_sizes.push(segment_size);
-            }
-
-            if let Some(&last) = split_at.last() {
-                let Some(last_segment_size) = data_buffer.len().checked_sub(last) else {
-                    panic!("`split_at` must not exceed the serialized record length");
-                };
-                segment_sizes.push(last_segment_size);
-            } else {
-                segment_sizes.push(data_buffer.len());
-            }
-
-            segment_sizes
-        };
+        let segment_sizes =
+            self.segment_sizes(&data_buffer, &registry.config.kdf, splitting, encryption)?;
 
         // Readers use the lowest collision index under which the record can be read, so the new
         // record would not be found if the previous one were left under a lower collision index.
@@ -590,9 +676,9 @@ impl Record {
 
         let open_options = {
             let mut open_options = OpenOptions::new();
-            open_options.create_new(!overwrite);
-            open_options.create(overwrite);
-            open_options.truncate(true);
+            // Any overwritten record has been removed by now, and the collision check below ensures
+            // that no fragment file exists, so an existing file must never be replaced.
+            open_options.create_new(true);
             open_options.write(true);
             open_options.read(cfg!(debug_assertions));
             open_options
@@ -603,12 +689,14 @@ impl Record {
         #[allow(clippy::never_loop)]
         let (collision_index, fragments) = 'collision_resolution_loop: loop {
             let mut fragments = Vec::with_capacity(segment_sizes.len());
+            let mut fragment_paths = HashSet::with_capacity(segment_sizes.len());
 
             'next_collision_index: for collision_index in
                 0..max_collision_resolution_attempts.checked_add(1).unwrap()
             {
                 trace!(%collision_index, "Checking collisions");
                 fragments.clear();
+                fragment_paths.clear();
 
                 let record_parameters = RecordParameters {
                     version: record_version,
@@ -642,6 +730,16 @@ impl Record {
                         continue 'next_collision_index;
                     }
 
+                    // None of this record's fragments exist yet, so collisions between them have
+                    // to be checked separately.
+                    if !fragment_paths.insert(fragment_path.clone()) {
+                        trace!(
+                            ?fragment_path,
+                            "Segments of the record collide with each other"
+                        );
+                        continue 'next_collision_index;
+                    }
+
                     fragments.push((fragment_key, fragment_path));
                 }
 
@@ -667,19 +765,11 @@ impl Record {
             {
                 let segment_data;
                 (segment_data, rest) = rest.split_at(segment_size);
-                let segment = Segment {
-                    metadata: {
-                        let mut metadata = SegmentMetadata::default();
-                        metadata.insert_file_tag(
-                            fragment_key.derive_file_tag(&registry.config.kdf).await?,
-                        );
-                        if segment_index == segment_sizes.len() - 1 {
-                            metadata.insert_last();
-                        }
-                        metadata
-                    },
-                    data: BytesOrAscii(segment_data.into()),
-                };
+                let segment = Segment::new(
+                    fragment_key.derive_file_tag(&registry.config.kdf).await?,
+                    segment_data.into(),
+                    segment_index == segment_sizes.len() - 1,
+                );
                 let fragment_file = open_options.open(fragment_path).await?;
                 created_fragment_paths.push(fragment_path);
                 let mut fragment_file_guard = fragment_file.lock_write().await?;
@@ -746,4 +836,165 @@ pub struct RecordWithContext<'record> {
     // TODO: Zeroize, ZeroizeOnDrop
     pub record: Cow<'record, Record>,
     pub context: RecordContext,
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::crypto::encryption::EncryptionAlgorithm;
+    use crate::crypto::kdf::KdfAlgorithm;
+
+    fn kdf_params() -> RegistryConfigKdf {
+        RegistryConfigKdf::builder()
+            .with_algorithm(KdfAlgorithm::Hkdf(Default::default()))
+            .build_with_random_root_predecessor_nonce(rand::rng())
+            .unwrap()
+    }
+
+    #[test]
+    fn segment_plaintext_length_does_not_depend_on_contents() {
+        let kdf_params = kdf_params();
+        let file_tag_length = kdf_params.get_file_tag_length_in_bytes() as usize;
+
+        for data_length in [0, 1, 23, 24, 255, 256, 65_535, 65_536] {
+            for last in [false, true] {
+                for byte in [0x00, 0x7F, 0xFF] {
+                    let file_tag = segment::FragmentFileTagBytes(BytesOrHexString(
+                        vec![byte; file_tag_length].into(),
+                    ));
+                    let segment = Segment::new(file_tag, vec![byte; data_length], last);
+                    let mut serialized = Vec::new();
+                    coset::cbor::into_writer(&segment, &mut serialized).unwrap();
+
+                    assert_eq!(
+                        Segment::plaintext_length(&kdf_params, data_length, last).unwrap(),
+                        serialized.len(),
+                        "data_length = {data_length}, last = {last}, byte = {byte}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn segment_max_data_length_is_the_largest_that_fits() {
+        let kdf_params = kdf_params();
+
+        for last in [false, true] {
+            let plaintext_length = |data_length| {
+                Segment::plaintext_length(&kdf_params, data_length, last).unwrap() as u64
+            };
+            let max_data_length = |max_plaintext_length, data_length_limit| {
+                Segment::max_data_length(&kdf_params, max_plaintext_length, last, data_length_limit)
+                    .unwrap()
+            };
+            let empty_length = plaintext_length(0);
+
+            assert_eq!(max_data_length(empty_length - 1, usize::MAX), None);
+            assert_eq!(max_data_length(empty_length, usize::MAX), Some(0));
+
+            // Covers lengths at which the head of the data byte string grows, which leave some of
+            // the space unused.
+            for max_plaintext_length in (empty_length..400).chain(65_570..65_600) {
+                let data_length = max_data_length(max_plaintext_length, usize::MAX).unwrap();
+
+                assert!(plaintext_length(data_length) <= max_plaintext_length);
+                assert!(plaintext_length(data_length + 1) > max_plaintext_length);
+                assert_eq!(
+                    max_data_length(max_plaintext_length, data_length),
+                    Some(data_length)
+                );
+                assert_eq!(
+                    max_data_length(max_plaintext_length, data_length / 2),
+                    Some(data_length / 2)
+                );
+            }
+
+            // The limit prevents allocating excessive amounts of memory.
+            assert_eq!(max_data_length(u64::MAX, 1000), Some(1000));
+        }
+    }
+
+    #[test]
+    fn fill_splitting_uses_as_few_segments_as_possible() {
+        let kdf_params = kdf_params();
+
+        for padding_to_bytes in [64, 67, 100, 256, 300] {
+            let encryption = SegmentEncryption {
+                algorithm: EncryptionAlgorithm::Aes256GcmSiv,
+                padding_to_bytes,
+            };
+            let max_size = |last| {
+                Segment::max_data_length(&kdf_params, padding_to_bytes, last, usize::MAX)
+                    .unwrap()
+                    .unwrap()
+            };
+
+            // Covers every possible remainder, including those that would fit into a segment only
+            // if it was not the last one.
+            for data_length in 0..1000 {
+                let record = Record {
+                    metadata: Default::default(),
+                    data: BytesOrAscii(vec![0xCC; data_length]),
+                };
+                let mut serialized = Vec::new();
+                coset::cbor::into_writer(&record, &mut serialized).unwrap();
+                let sizes = record
+                    .segment_sizes(
+                        &serialized,
+                        &kdf_params,
+                        RecordSplitting::Fill,
+                        Some(&encryption),
+                    )
+                    .unwrap();
+                let context = format!(
+                    "padding_to_bytes = {padding_to_bytes}, data_length = {data_length}, \
+                     sizes = {sizes:?}"
+                );
+                let (&last_size, other_sizes) = sizes.split_last().unwrap();
+                let min_other_segments = serialized
+                    .len()
+                    .saturating_sub(max_size(true))
+                    .div_ceil(max_size(false));
+
+                assert_eq!(sizes.iter().sum::<usize>(), serialized.len(), "{context}");
+                assert_eq!(other_sizes.len(), min_other_segments, "{context}");
+                assert!((1..=max_size(true)).contains(&last_size), "{context}");
+
+                if let Some((&second_to_last_size, filled_sizes)) = other_sizes.split_last() {
+                    assert!(
+                        (1..=max_size(false)).contains(&second_to_last_size),
+                        "{context}"
+                    );
+                    assert!(
+                        filled_sizes.iter().all(|&size| size == max_size(false)),
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_splitting_fails_if_padding_leaves_no_space() {
+        let kdf_params = kdf_params();
+        let encryption = SegmentEncryption {
+            algorithm: EncryptionAlgorithm::Aes256GcmSiv,
+            padding_to_bytes: 16,
+        };
+        let record = Record::default();
+        let mut serialized = Vec::new();
+        coset::cbor::into_writer(&record, &mut serialized).unwrap();
+        let result = record.segment_sizes(
+            &serialized,
+            &kdf_params,
+            RecordSplitting::Fill,
+            Some(&encryption),
+        );
+
+        assert!(
+            matches!(result, Err(Error::SegmentTooLarge { max_length: 16, .. })),
+            "{result:?}"
+        );
+    }
 }
