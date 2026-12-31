@@ -17,7 +17,8 @@ RRR_Registry = {
         file_name_length_in_bytes: uint .ge 1,
         file_tag_length_in_bytes: uint .ge 16,
         record_salt_length_in_bytes: uint .ge 16,
-        root_salt: bstr .size (16..1000), ; The upper bound is arbitrary.
+        ; Must also be at least `record_salt_length_in_bytes` long. The upper bound is arbitrary.
+        root_salt: bstr .size (16..1000),
     },
     verifying_keys: [ * RRR_VerifyingKey ],
 }

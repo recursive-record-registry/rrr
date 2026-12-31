@@ -2,7 +2,7 @@ use crate::cbor::{TAG_RRR_REGISTRY, TAG_SELF_DESCRIBED_CBOR};
 use crate::crypto::kdf::KdfAlgorithm;
 use crate::crypto::password_hash::PasswordHashAlgorithm;
 use crate::crypto::signature::VerifyingKey;
-use crate::error::{Error, InvalidParameterError, OptionExt, Result};
+use crate::error::{Error, GenericError, InvalidParameterError, OptionExt, Result};
 use crate::record::segment::{CollisionIndex, FragmentFileNameBytes, RecordVersion};
 use crate::record::{
     HashRecordPath, ListRecordVersionsOptions, LoadRecordOptions, Record, RecordListVersionsItem,
@@ -297,6 +297,8 @@ impl RegistryConfigKdfBuilder {
         self
     }
 
+    /// Fails if any of the lengths is lower than its minimum, or if `root_salt` is shorter than
+    /// `record_salt_length_in_bytes`.
     pub fn build(&self, root_salt: RecordSalt) -> Result<RegistryConfigKdf> {
         let algorithm = self.algorithm.unwrap_builder_parameter("algorithm")?;
         let file_name_length_in_bytes = ConfigParam::try_from(self.file_name_length_in_bytes)
@@ -305,13 +307,15 @@ impl RegistryConfigKdfBuilder {
             .map_err(InvalidParameterError::from)?;
         let record_salt_length_in_bytes = ConfigParam::try_from(self.record_salt_length_in_bytes)
             .map_err(InvalidParameterError::from)?;
-        Ok(RegistryConfigKdf {
+        let unvalidated = RegistryConfigKdfUnvalidated {
             root_salt,
             algorithm,
             file_name_length_in_bytes,
             file_tag_length_in_bytes,
             record_salt_length_in_bytes,
-        })
+        };
+
+        Ok(unvalidated.try_into()?)
     }
 
     pub fn build_with_random_root_salt(&self, csprng: impl CryptoRng) -> Result<RegistryConfigKdf> {
@@ -323,12 +327,57 @@ impl RegistryConfigKdfBuilder {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "RegistryConfigKdfUnvalidated")]
 pub struct RegistryConfigKdf {
     algorithm: KdfAlgorithm,
     file_name_length_in_bytes: ConfigParam<FileNameLengthInBytes>,
     file_tag_length_in_bytes: ConfigParam<FileTagLengthInBytes>,
     record_salt_length_in_bytes: ConfigParam<RecordSaltLengthInBytes>,
     root_salt: RecordSalt,
+}
+
+/// A [`RegistryConfigKdf`], the root salt of which may be too short.
+#[derive(Deserialize)]
+struct RegistryConfigKdfUnvalidated {
+    algorithm: KdfAlgorithm,
+    file_name_length_in_bytes: ConfigParam<FileNameLengthInBytes>,
+    file_tag_length_in_bytes: ConfigParam<FileTagLengthInBytes>,
+    record_salt_length_in_bytes: ConfigParam<RecordSaltLengthInBytes>,
+    root_salt: RecordSalt,
+}
+
+impl TryFrom<RegistryConfigKdfUnvalidated> for RegistryConfigKdf {
+    type Error = InvalidParameterError;
+
+    fn try_from(value: RegistryConfigKdfUnvalidated) -> std::result::Result<Self, Self::Error> {
+        let RegistryConfigKdfUnvalidated {
+            algorithm,
+            file_name_length_in_bytes,
+            file_tag_length_in_bytes,
+            record_salt_length_in_bytes,
+            root_salt,
+        } = value;
+        let root_salt_length = root_salt.len() as u64;
+
+        if root_salt_length < *record_salt_length_in_bytes {
+            return Err(InvalidParameterError {
+                label: "root_salt",
+                source: Box::new(GenericError::from(format!(
+                    "length of {root_salt_length} bytes is lower than `{label}`, which is {min}",
+                    label = RecordSaltLengthInBytes::LABEL,
+                    min = *record_salt_length_in_bytes,
+                ))),
+            });
+        }
+
+        Ok(Self {
+            algorithm,
+            file_name_length_in_bytes,
+            file_tag_length_in_bytes,
+            record_salt_length_in_bytes,
+            root_salt,
+        })
+    }
 }
 
 impl RegistryConfigKdf {

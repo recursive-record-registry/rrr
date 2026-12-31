@@ -66,6 +66,25 @@ fn config_file_length(registry_path: &Path) -> u64 {
         .len()
 }
 
+#[test]
+fn config_rejects_short_root_salts() {
+    let build = |length: u64| {
+        let root_salt = RegistryConfigKdf::generate_random_root_salt(rand::rng(), Some(length));
+
+        RegistryConfigKdf::builder()
+            .with_algorithm(KdfAlgorithm::Hkdf(Default::default()))
+            .with_record_salt_length_in_bytes(24)
+            .build(root_salt)
+    };
+
+    assert!(matches!(
+        build(23),
+        Err(Error::InvalidParameter(error)) if error.label == "root_salt"
+    ));
+    build(24).unwrap();
+    build(25).unwrap();
+}
+
 #[tokio::test]
 async fn lock_write_preserves_config() {
     let registry_dir = tempfile::tempdir().unwrap();

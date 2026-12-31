@@ -186,7 +186,7 @@ mod schema_rules {
             Record,
             segment::{FragmentFileTagBytes, Segment},
         },
-        registry::{RegistryConfig, RegistryConfigKdf},
+        registry::RegistryConfig,
     };
     use test_strategy::proptest;
 
@@ -207,13 +207,7 @@ mod schema_rules {
     #[proptest(cases = 1)]
     fn registry_schema_requires_verifying_keys(config: RegistryConfig) {
         let mut cbor = Value::serialized(&config).unwrap();
-        let Value::Tag(_, tagged) = &mut cbor else {
-            panic!("expected the self-described CBOR tag");
-        };
-        let Value::Tag(_, tagged) = &mut **tagged else {
-            panic!("expected the registry tag");
-        };
-        let fields = tagged.as_map_mut().unwrap();
+        let fields = registry_fields(&mut cbor);
         let field_count = fields.len();
 
         fields.retain(|(key, _)| key.as_text() != Some("verifying_keys"));
@@ -261,18 +255,52 @@ mod schema_rules {
     }
 
     #[proptest(cases = 1)]
-    fn registry_schema_limits_root_salt_length(mut config: RegistryConfig) {
-        let mut validate = |length: u64| {
-            let root_salt = RegistryConfigKdf::generate_random_root_salt(rand::rng(), Some(length));
-            config.kdf = RegistryConfigKdf::builder()
-                .with_algorithm(config.kdf.get_algorithm().clone())
-                .build(root_salt)
+    fn registry_schema_limits_root_salt_length(config: RegistryConfig) {
+        let with_salt_lengths = |record_salt_length: u64, root_salt_length: usize| {
+            let mut cbor = Value::serialized(&config).unwrap();
+            let kdf = field_mut(registry_fields(&mut cbor), "kdf")
+                .as_map_mut()
                 .unwrap();
-            try_validate_with_cddl("cddl/registry.cddl", Value::serialized(&config).unwrap())
+
+            *field_mut(kdf, "record_salt_length_in_bytes") = record_salt_length.into();
+            *field_mut(kdf, "root_salt") = Value::Bytes(vec![0; root_salt_length]);
+            cbor
         };
 
-        validate(15).unwrap_err();
-        validate(16).unwrap();
+        let too_short = with_salt_lengths(16, 15);
+        assert!(too_short.deserialized::<RegistryConfig>().is_err());
+        try_validate_with_cddl("cddl/registry.cddl", too_short).unwrap_err();
+
+        let shortest = with_salt_lengths(16, 16);
+        assert!(shortest.deserialized::<RegistryConfig>().is_ok());
+        try_validate_with_cddl("cddl/registry.cddl", shortest).unwrap();
+
+        // The schema cannot express that the limit depends on another field.
+        let shorter_than_record_salts = with_salt_lengths(17, 16);
+        assert!(
+            shorter_than_record_salts
+                .deserialized::<RegistryConfig>()
+                .is_err()
+        );
+    }
+
+    fn registry_fields(cbor: &mut Value) -> &mut Vec<(Value, Value)> {
+        let Value::Tag(_, tagged) = cbor else {
+            panic!("expected the self-described CBOR tag");
+        };
+        let Value::Tag(_, tagged) = &mut **tagged else {
+            panic!("expected the registry tag");
+        };
+
+        tagged.as_map_mut().unwrap()
+    }
+
+    fn field_mut<'a>(fields: &'a mut [(Value, Value)], name: &str) -> &'a mut Value {
+        fields
+            .iter_mut()
+            .find(|(key, _)| key.as_text() == Some(name))
+            .map(|(_, value)| value)
+            .unwrap()
     }
 
     fn encrypted_fragment(algorithm: Algorithm) -> Value {
