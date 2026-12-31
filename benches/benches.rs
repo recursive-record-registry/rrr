@@ -26,12 +26,12 @@ fn bench_hash_params(c: &mut Criterion) {
             prf: HkdfPrf::Sha256,
         }))
         .with_file_name_length_in_bytes(8)
-        .with_succession_nonce_length_in_bytes(32)
-        .build_with_random_root_predecessor_nonce(rand::rng())
+        .with_record_salt_length_in_bytes(32)
+        .build_with_random_root_salt(rand::rng())
         .unwrap();
     let key = RecordKey {
         record_name: RecordName::from(b"hello".to_vec()),
-        predecessor_nonce: kdf.get_root_record_predecessor_nonce().clone(),
+        salt: kdf.get_root_salt().clone(),
     };
 
     c.bench_function("hash_params", |b| {

@@ -113,7 +113,7 @@ async fn verify_cddl_fragment(
     } = args;
     let record_key = RecordKey {
         record_name: Default::default(),
-        predecessor_nonce: config.kdf.get_root_record_predecessor_nonce().clone(),
+        salt: config.kdf.get_root_salt().clone(),
     };
     let hashed_record_key = record_key.hash(&config.hash).await.unwrap();
     let fragment_key = FragmentKey {

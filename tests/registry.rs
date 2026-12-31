@@ -29,16 +29,16 @@ use std::{
     time::Duration,
 };
 
-/// A config with cheap password hashing, and a random root predecessor nonce of the given length.
-fn config(succession_nonce_length_in_bytes: u64) -> RegistryConfig {
+/// A config with cheap password hashing, and a random root salt of the given length.
+fn config(record_salt_length_in_bytes: u64) -> RegistryConfig {
     config_with_file_name_length(
-        succession_nonce_length_in_bytes,
+        record_salt_length_in_bytes,
         FileNameLengthInBytes::RECOMMENDED,
     )
 }
 
 fn config_with_file_name_length(
-    succession_nonce_length_in_bytes: u64,
+    record_salt_length_in_bytes: u64,
     file_name_length_in_bytes: u64,
 ) -> RegistryConfig {
     let mut argon2_params = Argon2Params::default();
@@ -52,9 +52,9 @@ fn config_with_file_name_length(
         },
         kdf: RegistryConfigKdf::builder()
             .with_algorithm(KdfAlgorithm::Hkdf(Default::default()))
-            .with_succession_nonce_length_in_bytes(succession_nonce_length_in_bytes)
+            .with_record_salt_length_in_bytes(record_salt_length_in_bytes)
             .with_file_name_length_in_bytes(file_name_length_in_bytes)
-            .build_with_random_root_predecessor_nonce(rand::rng())
+            .build_with_random_root_salt(rand::rng())
             .unwrap(),
         verifying_keys: vec![],
     }

@@ -44,10 +44,18 @@ pub use key::*;
 pub use options::*;
 pub use path::*;
 
+/// The salt a record's name is hashed with, see [`RecordKey`].
+///
+/// The salt of the root record is specified by the public registry config. It may be any value, but
+/// should be unique to the registry, so that guesses of record names cannot be reused across
+/// registries.
+/// All other salts are derived from the hashed key of the parent record, and shared by all of its
+/// children. Unlike the root salt, they must be kept **secret**: knowing one is enough to guess the
+/// names of those children, without knowing the name of the parent.
 #[derive(Clone, PartialEq, Eq, Debug, Zeroize, ZeroizeOnDrop, Serialize, Deserialize)]
-pub struct SuccessionNonce(pub(crate) Secret<BytesOrHexString<Box<[u8]>>>);
+pub struct RecordSalt(pub(crate) Secret<BytesOrHexString<Box<[u8]>>>);
 
-impl Deref for SuccessionNonce {
+impl Deref for RecordSalt {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
@@ -55,7 +63,7 @@ impl Deref for SuccessionNonce {
     }
 }
 
-impl DerefMut for SuccessionNonce {
+impl DerefMut for RecordSalt {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
@@ -847,7 +855,7 @@ mod test {
     fn kdf_params() -> RegistryConfigKdf {
         RegistryConfigKdf::builder()
             .with_algorithm(KdfAlgorithm::Hkdf(Default::default()))
-            .build_with_random_root_predecessor_nonce(rand::rng())
+            .build_with_random_root_salt(rand::rng())
             .unwrap()
     }
 

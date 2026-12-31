@@ -263,7 +263,7 @@ footer p span{display:block;max-width:80ch}
 <p class="lead"><span>This is the recursive part. A record’s name in the tree is its password, and each record supplies the salt needed to reach its children.</span></p>
 
 <div class="rec-k">
- <div class="cell"><b>Root record</b>Its password, which may be empty, and the root nonce from <code>registry.cbor</code> as the salt</div>
+ <div class="cell"><b>Root record</b>Its password, which may be empty, and the root salt from <code>registry.cbor</code></div>
  <div class="arr"></div>
  <div class="cell solid"><b>Argon2, slow</b>Makes the record key. Slow on purpose, so guessing is expensive.</div>
  <div class="arr"></div>
@@ -271,12 +271,12 @@ footer p span{display:block;max-width:80ch}
   <div><b>File name</b><span>where the fragment is</span></div>
   <div><b>File tag</b><span>whether it is the right one</span></div>
   <div><b>Encryption key</b><span>how to open it</span></div>
-  <div class="next"><b>Succession nonce</b><span>how to reach the children</span></div>
+  <div class="next"><b>Child salt</b><span>how to reach the children</span></div>
  </div>
 </div>
-<div class="down"><i></i><span>becomes the salt of every child</span></div>
+<div class="down"><i></i><span>is the salt of every child</span></div>
 <div class="rec-k">
- <div class="cell"><b>Child record</b>Its own password, and its parent’s <span class="salt">succession nonce</span> as the salt</div>
+ <div class="cell"><b>Child record</b>Its own password, and the <span class="salt">child salt</span> derived from its parent</div>
  <div class="arr"></div>
  <div class="cell solid"><b>Argon2, slow</b>Gives a different key even if two records in different places share a password.</div>
  <div class="arr"></div>
@@ -291,10 +291,10 @@ footer p span{display:block;max-width:80ch}
 
 <section>
 <h2>registry.cbor is where every reader starts</h2>
-<p class="lead"><span>There is one per registry, next to the <code>records</code> directory. It is tagged 55799 and RRRC, is neither encrypted nor signed, and takes about 350 bytes with one author key.</span></p>
+<p class="lead"><span>There is one per registry, next to the <code>records</code> directory. It is tagged 55799 and RRRC, is neither encrypted nor signed, and takes about 330 bytes with one author key.</span></p>
 <div class="reg">
  <div><h3>hash</h3><p>How to turn a password into a record key.</p><ul><li>Argon2 variant and its memory, time and parallelism costs, which set the price of a guess</li><li>An optional pepper. It is public, and works as an extra salt for the whole registry</li><li>Length of the record key</li></ul></div>
- <div><h3>kdf</h3><p>How to turn a record key into names and keys.</p><ul><li>HKDF with SHA-256 or SHA-512</li><li>Lengths of the file name, file tag and succession nonce</li><li>The root nonce, random for each registry, so guesses can’t be prepared in advance or reused elsewhere</li></ul></div>
+ <div><h3>kdf</h3><p>How to turn a record key into names and keys.</p><ul><li>HKDF with SHA-256 or SHA-512</li><li>Lengths of the file name, file tag and record salts</li><li>The root salt, random for each registry, so guesses can’t be prepared in advance or reused elsewhere</li></ul></div>
  <div><h3>verifying_keys</h3><p>Whose signatures to accept.</p><ul><li>The author’s Ed25519 public keys, stored as COSE keys</li><li>Fragments can come from anyone, because they are checked against these</li></ul></div>
 </div>
 <div class="trust">

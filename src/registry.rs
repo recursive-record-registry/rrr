@@ -6,7 +6,7 @@ use crate::error::{Error, InvalidParameterError, OptionExt, Result};
 use crate::record::segment::{CollisionIndex, FragmentFileNameBytes, RecordVersion};
 use crate::record::{
     HashRecordPath, ListRecordVersionsOptions, LoadRecordOptions, Record, RecordListVersionsItem,
-    RecordReadVersionSuccess, SaveRecordOptions, SuccessionNonce,
+    RecordReadVersionSuccess, RecordSalt, SaveRecordOptions,
 };
 use crate::utils::blocking_io::{decode_blocking, encode_blocking};
 use crate::utils::fd_lock::{FileLock, ReadLock, WriteLock};
@@ -235,7 +235,7 @@ macro_rules! define_config_params {
 
 define_config_params! {
     output_length_in_bytes: u64 = 32 >= 16,
-    succession_nonce_length_in_bytes: u64 = 32 >= 16,
+    record_salt_length_in_bytes: u64 = 32 >= 16,
     file_name_length_in_bytes: u64 = 8 >= 1,
     file_tag_length_in_bytes: u64 = 32 >= 16,
     segment_padding_to_bytes: u64 = 1024 >= 256,
@@ -253,7 +253,7 @@ pub struct RegistryConfigKdfBuilder {
     algorithm: Option<KdfAlgorithm>,
     file_name_length_in_bytes: <FileNameLengthInBytes as ConfigParamTrait>::T,
     file_tag_length_in_bytes: <FileTagLengthInBytes as ConfigParamTrait>::T,
-    succession_nonce_length_in_bytes: <SuccessionNonceLengthInBytes as ConfigParamTrait>::T,
+    record_salt_length_in_bytes: <RecordSaltLengthInBytes as ConfigParamTrait>::T,
 }
 
 impl Default for RegistryConfigKdfBuilder {
@@ -262,8 +262,7 @@ impl Default for RegistryConfigKdfBuilder {
             algorithm: Default::default(),
             file_name_length_in_bytes: <FileNameLengthInBytes as ConfigParamTrait>::RECOMMENDED,
             file_tag_length_in_bytes: <FileTagLengthInBytes as ConfigParamTrait>::RECOMMENDED,
-            succession_nonce_length_in_bytes:
-                <SuccessionNonceLengthInBytes as ConfigParamTrait>::RECOMMENDED,
+            record_salt_length_in_bytes: <RecordSaltLengthInBytes as ConfigParamTrait>::RECOMMENDED,
         }
     }
 }
@@ -290,39 +289,35 @@ impl RegistryConfigKdfBuilder {
         self
     }
 
-    pub fn with_succession_nonce_length_in_bytes(
+    pub fn with_record_salt_length_in_bytes(
         &mut self,
-        succession_nonce_length_in_bytes: <SuccessionNonceLengthInBytes as ConfigParamTrait>::T,
+        record_salt_length_in_bytes: <RecordSaltLengthInBytes as ConfigParamTrait>::T,
     ) -> &mut Self {
-        self.succession_nonce_length_in_bytes = succession_nonce_length_in_bytes;
+        self.record_salt_length_in_bytes = record_salt_length_in_bytes;
         self
     }
 
-    pub fn build(&self, root_predecessor_nonce: SuccessionNonce) -> Result<RegistryConfigKdf> {
+    pub fn build(&self, root_salt: RecordSalt) -> Result<RegistryConfigKdf> {
         let algorithm = self.algorithm.unwrap_builder_parameter("algorithm")?;
         let file_name_length_in_bytes = ConfigParam::try_from(self.file_name_length_in_bytes)
             .map_err(InvalidParameterError::from)?;
         let file_tag_length_in_bytes = ConfigParam::try_from(self.file_tag_length_in_bytes)
             .map_err(InvalidParameterError::from)?;
-        let succession_nonce_length_in_bytes =
-            ConfigParam::try_from(self.succession_nonce_length_in_bytes)
-                .map_err(InvalidParameterError::from)?;
+        let record_salt_length_in_bytes = ConfigParam::try_from(self.record_salt_length_in_bytes)
+            .map_err(InvalidParameterError::from)?;
         Ok(RegistryConfigKdf {
-            root_predecessor_nonce,
+            root_salt,
             algorithm,
             file_name_length_in_bytes,
             file_tag_length_in_bytes,
-            succession_nonce_length_in_bytes,
+            record_salt_length_in_bytes,
         })
     }
 
-    pub fn build_with_random_root_predecessor_nonce(
-        &self,
-        csprng: impl CryptoRng,
-    ) -> Result<RegistryConfigKdf> {
-        self.build(RegistryConfigKdf::generate_random_root_predecessor_nonce(
+    pub fn build_with_random_root_salt(&self, csprng: impl CryptoRng) -> Result<RegistryConfigKdf> {
+        self.build(RegistryConfigKdf::generate_random_root_salt(
             csprng,
-            Some(self.succession_nonce_length_in_bytes),
+            Some(self.record_salt_length_in_bytes),
         ))
     }
 }
@@ -332,8 +327,8 @@ pub struct RegistryConfigKdf {
     algorithm: KdfAlgorithm,
     file_name_length_in_bytes: ConfigParam<FileNameLengthInBytes>,
     file_tag_length_in_bytes: ConfigParam<FileTagLengthInBytes>,
-    succession_nonce_length_in_bytes: ConfigParam<SuccessionNonceLengthInBytes>,
-    root_predecessor_nonce: SuccessionNonce,
+    record_salt_length_in_bytes: ConfigParam<RecordSaltLengthInBytes>,
+    root_salt: RecordSalt,
 }
 
 impl RegistryConfigKdf {
@@ -341,15 +336,15 @@ impl RegistryConfigKdf {
         Default::default()
     }
 
-    pub fn generate_random_root_predecessor_nonce(
+    pub fn generate_random_root_salt(
         mut csprng: impl CryptoRng,
-        succession_nonce_length_in_bytes: Option<u64>,
-    ) -> SuccessionNonce {
-        let succession_nonce_length_in_bytes =
-            succession_nonce_length_in_bytes.unwrap_or(SuccessionNonceLengthInBytes::RECOMMENDED);
-        let mut bytes = vec![0_u8; succession_nonce_length_in_bytes as usize].into_boxed_slice();
+        record_salt_length_in_bytes: Option<u64>,
+    ) -> RecordSalt {
+        let record_salt_length_in_bytes =
+            record_salt_length_in_bytes.unwrap_or(RecordSaltLengthInBytes::RECOMMENDED);
+        let mut bytes = vec![0_u8; record_salt_length_in_bytes as usize].into_boxed_slice();
         csprng.fill_bytes(&mut bytes);
-        SuccessionNonce(Secret(BytesOrHexString(bytes)))
+        RecordSalt(Secret(BytesOrHexString(bytes)))
     }
 
     pub fn get_algorithm(&self) -> &KdfAlgorithm {
@@ -364,14 +359,14 @@ impl RegistryConfigKdf {
         *self.file_tag_length_in_bytes
     }
 
-    pub fn get_succession_nonce_length_in_bytes(
+    pub fn get_record_salt_length_in_bytes(
         &self,
-    ) -> <SuccessionNonceLengthInBytes as ConfigParamTrait>::T {
-        *self.succession_nonce_length_in_bytes
+    ) -> <RecordSaltLengthInBytes as ConfigParamTrait>::T {
+        *self.record_salt_length_in_bytes
     }
 
-    pub fn get_root_record_predecessor_nonce(&self) -> &SuccessionNonce {
-        &self.root_predecessor_nonce
+    pub fn get_root_salt(&self) -> &RecordSalt {
+        &self.root_salt
     }
 }
 
@@ -379,13 +374,13 @@ impl RegistryConfigKdf {
 prop_compose! {
     fn arb_registry_config_kdf()(
         algorithm in any::<KdfAlgorithm>(),
-        succession_nonce_length_in_bytes in arb_config_param(128),
+        record_salt_length_in_bytes in arb_config_param(128),
         file_name_length_in_bytes in arb_config_param(64),
         file_tag_length_in_bytes in arb_config_param(64),
     )(
-        root_predecessor_nonce in vec(any::<u8>(), (*succession_nonce_length_in_bytes as usize)..=128),
+        root_salt in vec(any::<u8>(), (*record_salt_length_in_bytes as usize)..=128),
         algorithm in Just(algorithm),
-        succession_nonce_length_in_bytes in Just(succession_nonce_length_in_bytes),
+        record_salt_length_in_bytes in Just(record_salt_length_in_bytes),
         file_name_length_in_bytes in Just(file_name_length_in_bytes),
         file_tag_length_in_bytes in Just(file_tag_length_in_bytes),
     ) -> RegistryConfigKdf {
@@ -393,8 +388,8 @@ prop_compose! {
             algorithm,
             file_name_length_in_bytes,
             file_tag_length_in_bytes,
-            succession_nonce_length_in_bytes,
-            root_predecessor_nonce: SuccessionNonce(Secret(BytesOrHexString(root_predecessor_nonce.into()))),
+            record_salt_length_in_bytes,
+            root_salt: RecordSalt(Secret(BytesOrHexString(root_salt.into()))),
         }
     }
 }

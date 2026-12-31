@@ -4,7 +4,7 @@ use prop::collection::vec;
 use proptest::prelude::*;
 use rrr::error::Error;
 use rrr::record::segment::{CollisionIndex, RecordVersion, SegmentEncryption};
-use rrr::record::{LoadRecordOptions, RecordName, SaveRecordOptions, SuccessionNonce};
+use rrr::record::{LoadRecordOptions, RecordName, RecordSalt, SaveRecordOptions};
 use rrr::utils::fd_lock::FileLock;
 use rrr::utils::serde::BytesOrHexString;
 use rrr::{
@@ -66,25 +66,21 @@ fn arb_record_test_tree(
 fn hash_registry_tree_recursive<'a, L: FileLock + 'a>(
     registry: &'a Registry<L>,
     record_test_node: &'a RecordTestNode,
-    predecessor_nonce: Option<&'a SuccessionNonce>,
+    salt: Option<&'a RecordSalt>,
     result: &'a mut Vec<(RecordKey, HashedRecordKey, RecordVersion, Record)>,
 ) -> BoxFuture<'a, ()> {
     async move {
         let record_key = RecordKey {
             record_name: record_test_node.record_name.clone(),
-            predecessor_nonce: if let Some(predecessor_nonce) = predecessor_nonce {
-                predecessor_nonce.clone()
+            salt: if let Some(salt) = salt {
+                salt.clone()
             } else {
-                registry
-                    .config
-                    .kdf
-                    .get_root_record_predecessor_nonce()
-                    .clone()
+                registry.config.kdf.get_root_salt().clone()
             },
         };
         let hashed_record_key = record_key.hash(&registry.config.hash).await.unwrap();
-        let succession_nonce = hashed_record_key
-            .derive_succession_nonce(&registry.config.kdf)
+        let child_salt = hashed_record_key
+            .derive_child_salt(&registry.config.kdf)
             .await
             .unwrap();
 
@@ -98,8 +94,7 @@ fn hash_registry_tree_recursive<'a, L: FileLock + 'a>(
         }
 
         for successor in &record_test_node.successors {
-            hash_registry_tree_recursive(registry, successor, Some(&succession_nonce), result)
-                .await;
+            hash_registry_tree_recursive(registry, successor, Some(&child_salt), result).await;
         }
     }
     .boxed()
@@ -108,10 +103,10 @@ fn hash_registry_tree_recursive<'a, L: FileLock + 'a>(
 async fn hash_registry_tree<'a, L: FileLock + 'a>(
     registry: &'a Registry<L>,
     record_test_node: &'a RecordTestNode,
-    predecessor_nonce: Option<&'a SuccessionNonce>,
+    salt: Option<&'a RecordSalt>,
 ) -> Vec<(RecordKey, HashedRecordKey, RecordVersion, Record)> {
     let mut result = Vec::new();
-    hash_registry_tree_recursive(registry, record_test_node, predecessor_nonce, &mut result).await;
+    hash_registry_tree_recursive(registry, record_test_node, salt, &mut result).await;
     result
 }
 
@@ -239,7 +234,7 @@ async fn prop_registry(
 //             Argon2Params::default_with_random_pepper_of_recommended_length(OsRng),
 //         ),
 //         kdf_input_length_in_bytes: 32,
-//         successor_nonce_length_in_bytes: 32,
+//         record_salt_length_in_bytes: 32,
 //     };
 //     let record = RecordWithContext {
 //         record: Cow::Owned(Record {
@@ -255,8 +250,8 @@ async fn prop_registry(
 //         context: RecordContext {
 //             key: RecordKey {
 //                 record_name: b"hello".into(),
-//                 predecessor_nonce: SuccessionNonce(
-//                     (0_u8..hash.successor_nonce_length_in_bytes as u8).collect::<Box<[u8]>>(),
+//                 salt: RecordSalt(
+//                     (0_u8..hash.record_salt_length_in_bytes as u8).collect::<Box<[u8]>>(),
 //                 ),
 //             },
 //         },

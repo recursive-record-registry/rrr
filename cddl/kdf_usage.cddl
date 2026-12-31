@@ -1,6 +1,6 @@
 RRR_KdfUsage = {
     RRR_KdfUsage_Custom
-    // RRR_KdfUsage_SuccessionNonce
+    // RRR_KdfUsage_ChildSalt
     // RRR_KdfUsage_Fragment
 }
 
@@ -8,8 +8,8 @@ RRR_KdfUsage_Custom = (
     custom: bstr, ; An arbitrary byte string
 )
 
-RRR_KdfUsage_SuccessionNonce = (
-    succession_nonce: {},
+RRR_KdfUsage_ChildSalt = (
+    child_salt: {},
 )
 
 RRR_KdfUsage_Fragment = (

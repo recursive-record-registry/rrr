@@ -87,31 +87,24 @@ impl HashRecordPath for RecordPath {
                 .next()
                 .expect("record path should never be empty")
                 .clone(),
-            predecessor_nonce: registry
-                .config
-                .kdf
-                .get_root_record_predecessor_nonce()
-                .clone(),
+            salt: registry.config.kdf.get_root_salt().clone(),
         }
         .hash(&registry.config.hash)
         .await?;
-        let predecessor_nonce = futures::stream::iter(record_names_iter.cloned().map(Ok))
+        let hashed_record_key = futures::stream::iter(record_names_iter.cloned().map(Ok))
             .try_fold(
                 hashed_record_key_root,
                 async |hashed_record_key: HashedRecordKey, record_name| {
-                    let predecessor_nonce = hashed_record_key
-                        .derive_succession_nonce(&registry.config.kdf)
+                    let salt = hashed_record_key
+                        .derive_child_salt(&registry.config.kdf)
                         .await?;
-                    let record_key = RecordKey {
-                        record_name,
-                        predecessor_nonce,
-                    };
+                    let record_key = RecordKey { record_name, salt };
 
                     record_key.hash(&registry.config.hash).await
                 },
             )
             .await?;
 
-        Ok(predecessor_nonce)
+        Ok(hashed_record_key)
     }
 }

@@ -103,7 +103,7 @@ impl FragmentKey {
 #[serde(rename_all = "snake_case")]
 pub enum KdfUsage {
     Custom(BytesOrHexString<Vec<u8>>),
-    SuccessionNonce {},
+    ChildSalt {},
     Fragment {
         usage: KdfUsageFragmentUsage,
         parameters: KdfUsageFragmentParameters,

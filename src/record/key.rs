@@ -15,24 +15,23 @@ use std::ops::{Deref, DerefMut};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::segment::FragmentFileTagBytes;
-use super::{RecordName, SuccessionNonce};
+use super::{RecordName, RecordSalt};
 
 #[derive(Clone, Debug, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct RecordKey {
     // TODO: Use / as a path separator, and escape / with //.
     pub record_name: RecordName,
-    pub predecessor_nonce: SuccessionNonce,
+    /// The root salt of the registry, or the child salt derived from the parent record.
+    pub salt: RecordSalt,
 }
 
 impl RecordKey {
     pub fn hash_blocking(&self, hash_params: &RegistryConfigHash) -> Result<HashedRecordKey> {
         let mut output_bytes =
             vec![0_u8; *hash_params.output_length_in_bytes as usize].into_boxed_slice();
-        hash_params.algorithm.hash_password(
-            &self.record_name,
-            &self.predecessor_nonce,
-            &mut output_bytes,
-        )?;
+        hash_params
+            .algorithm
+            .hash_password(&self.record_name, &self.salt, &mut output_bytes)?;
         let hashed_record_key = HashedRecordKey(Secret(output_bytes));
         Ok(hashed_record_key)
     }
@@ -99,17 +98,15 @@ impl HashedRecordKey {
         Ok(())
     }
 
-    pub async fn derive_succession_nonce(
-        &self,
-        kdf_params: &RegistryConfigKdf,
-    ) -> Result<SuccessionNonce> {
-        let mut okm = vec![0_u8; kdf_params.get_succession_nonce_length_in_bytes() as usize]
-            .into_boxed_slice();
+    /// Derives the salt shared by all children of this record.
+    pub async fn derive_child_salt(&self, kdf_params: &RegistryConfigKdf) -> Result<RecordSalt> {
+        let mut okm =
+            vec![0_u8; kdf_params.get_record_salt_length_in_bytes() as usize].into_boxed_slice();
 
-        self.derive_key(&KdfUsage::SuccessionNonce {}, kdf_params, &mut okm)
+        self.derive_key(&KdfUsage::ChildSalt {}, kdf_params, &mut okm)
             .await?;
 
-        Ok(SuccessionNonce(Secret(BytesOrHexString(okm))))
+        Ok(RecordSalt(Secret(BytesOrHexString(okm))))
     }
 
     pub async fn derive_fragment_file_name(
