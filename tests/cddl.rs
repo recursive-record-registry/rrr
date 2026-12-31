@@ -184,7 +184,7 @@ mod schema_rules {
         crypto::encryption::EncryptionAlgorithm,
         record::{
             Record,
-            segment::{FragmentFileTagBytes, Segment},
+            segment::{FragmentFileTagBytes, Segment, SegmentMetadata},
         },
         registry::RegistryConfig,
     };
@@ -237,6 +237,24 @@ mod schema_rules {
         let unsupported = Algorithm::Assigned(coset::iana::Algorithm::A256GCM);
 
         validate_fragment(encrypted_fragment(unsupported)).unwrap_err();
+    }
+
+    #[test]
+    fn segment_schema_allows_unknown_metadata() {
+        let validate = |key: Value, value: Value| {
+            let mut segment = Segment::default();
+            let file_tag = vec![0; 32].into_boxed_slice();
+            segment
+                .metadata
+                .insert_file_tag(FragmentFileTagBytes(file_tag.into()));
+            segment.metadata.insert(key, value);
+            try_validate_with_cddl("cddl/segment.cddl", Value::serialized(&segment).unwrap())
+        };
+
+        validate("title".into(), "value".into()).unwrap();
+        validate(1000.into(), Value::Array(vec![true.into()])).unwrap();
+        // Registered keys must still have values of the correct type.
+        validate(SegmentMetadata::KEY_LAST.into(), "value".into()).unwrap_err();
     }
 
     #[test]

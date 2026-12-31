@@ -2,6 +2,9 @@
 ; Recursive Record Registry (RRR)
 ;
 
+; Module directive, see https://datatracker.ietf.org/doc/draft-ietf-cbor-cddl-modules/
+;# include cose
+
 ; The contents of a decrypted file is called a record segment.
 
 RRR_Segment = #6.1381126739([
@@ -11,7 +14,7 @@ RRR_Segment = #6.1381126739([
 
 RRR_SegmentMetadata = {
     RRR_SegmentMetadataRegistered,
-    ; * label => values ; TODO lenient matching for input data
+    * label => values ; unknown metadata, ignored by readers
 }
 
 RRR_SegmentMetadataRegistered = (
