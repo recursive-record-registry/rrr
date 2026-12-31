@@ -67,14 +67,17 @@ test-strategy = { version = "0.4.5", optional = true }
 rrr = { path = ".", features = ["proptest"] }
 proptest = "1.12"
 test-strategy = "0.4.5"
-# Workaround for map validation bugs in `cddl` 0.10.7 (the latest release; earlier 0.10.x untested),
-# which make the tests in `tests/cddl.rs` fail on valid data. The validator rejects map entries
-# whose key is a type choice, such as `* label => values` in `COSE_Key`
-# (https://github.com/anweiss/cddl/issues/837, fixed on `main` but unreleased), and entries whose
-# key is a rule name bound to an integer, such as `RRR_SegmentMetadataRegistered_file_tag ^=> bstr`
-# (no upstream issue found). Once a release fixes both, upgrade to it; `tests/cddl.rs` needs no
-# changes.
-cddl = "0.9.5"
+# Workaround for `cddl` 0.10.7 (the latest release) and 0.9.5 not being usable by `tests/cddl.rs`, so
+# an unreleased commit of `main` is used instead. Other releases are untested.
+# - Neither supports modules, which the files in `cddl` use to include each other
+#   (https://github.com/anweiss/cddl/issues/711).
+# - 0.10.7 rejects valid maps with entries whose key is a type choice, such as `* label => values` in
+#   `COSE_Key` (https://github.com/anweiss/cddl/issues/837), or a rule name bound to an integer, such
+#   as `RRR_SegmentMetadataRegistered_file_tag ^=> bstr` (no upstream issue found).
+# - 0.9.5 accepts any tagged value in place of a `bstr`, which hides invalid data, and rejects valid
+#   COSE headers because of `.cbor` in `empty_or_serialized_map` (no upstream issues found).
+# Once a release newer than 0.10.7 contains this commit, replace `git` and `rev` with its `version`.
+cddl = { git = "https://github.com/anweiss/cddl.git", rev = "b221bda8105536c1e30a022b6988b9f90a8e3302", features = ["modules"] }
 criterion = { version = "0.8.2", features = ["async_tokio"] }
 tempfile = "3.27"
 tracing-test = { version = "0.2.6", features = ["no-env-filter"] }

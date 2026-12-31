@@ -21,13 +21,3 @@ RRR_SegmentMetadataRegistered = (
 
 RRR_SegmentMetadataRegistered_file_tag = 1   ; file_tag -- Used to verify fragment's association to a record
 RRR_SegmentMetadataRegistered_last = 2  ; last -- This is the last segment of the record.
-
-;
-; CBOR Object Signing and Encryption (COSE)
-; https://datatracker.ietf.org/doc/html/rfc8152
-;
-
-; 1.4. CBOR-Related Terminology
-; https://datatracker.ietf.org/doc/html/rfc8152#section-1.4
-; label = int / tstr
-; values = any

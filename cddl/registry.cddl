@@ -2,6 +2,9 @@
 ; Recursive Record Registry (RRR)
 ;
 
+; Module directive, see https://datatracker.ietf.org/doc/draft-ietf-cbor-cddl-modules/
+;# include cose
+
 RRR_RegistryFile = #6.55799(#6.1381126723(RRR_Registry))
 
 RRR_Registry = {
@@ -65,24 +68,3 @@ COSE_Key_alg_EdDSA = -8
 COSE_Key_crv = -1
 COSE_Key_crv_Ed25519 = 6
 COSE_Key_x = -2
-
-;
-; CBOR Object Signing and Encryption (COSE)
-; https://datatracker.ietf.org/doc/html/rfc8152
-;
-
-; 7. Key Objects
-; https://datatracker.ietf.org/doc/html/rfc8152#section-7
-COSE_Key = {
-    1 => tstr / int,          ; kty
-    ? 2 => bstr,              ; kid
-    ? 3 => tstr / int,        ; alg
-    ? 4 => [+ (tstr / int) ], ; key_ops
-    ? 5 => bstr,              ; Base IV
-    * label => values
-}
-
-; 1.4. CBOR-Related Terminology
-; https://datatracker.ietf.org/doc/html/rfc8152#section-1.4
-label = int / tstr
-values = any

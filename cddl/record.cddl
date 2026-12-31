@@ -19,13 +19,3 @@ RRR_RecordMetadataRegistered = (
 )
 
 RRR_RecordMetadataRegistered_created_at = 1
-
-;
-; CBOR Object Signing and Encryption (COSE)
-; https://datatracker.ietf.org/doc/html/rfc8152
-;
-
-; 1.4. CBOR-Related Terminology
-; https://datatracker.ietf.org/doc/html/rfc8152#section-1.4
-; label = int / tstr
-; values = any
