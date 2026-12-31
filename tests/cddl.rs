@@ -176,13 +176,17 @@ async fn verify_cddl_kdf_usage(kdf_usage: KdfUsage) {
 mod schema_rules {
     use super::try_validate_with_cddl;
     use coset::{
-        AsCborValue, CborSerializable, CoseEncrypt0, CoseEncrypt0Builder, CoseSign,
-        CoseSignBuilder, CoseSignature, TaggedCborSerializable,
+        Algorithm, AsCborValue, CborSerializable, CoseEncrypt0, CoseEncrypt0Builder, CoseSign,
+        CoseSignBuilder, CoseSignature, Header, TaggedCborSerializable,
     };
     use rrr::{
         cbor::{TAG_RRR_FRAGMENT, TAG_SELF_DESCRIBED_CBOR, Value},
-        record::Record,
-        registry::RegistryConfig,
+        crypto::encryption::EncryptionAlgorithm,
+        record::{
+            Record,
+            segment::{FragmentFileTagBytes, Segment},
+        },
+        registry::{RegistryConfig, RegistryConfigKdf},
     };
     use test_strategy::proptest;
 
@@ -227,19 +231,66 @@ mod schema_rules {
                 .build();
             Value::Tag(CoseSign::TAG, Box::new(signed.to_cbor_value().unwrap()))
         };
-        let validate = |fragment: Value| {
-            let tagged = Value::Tag(TAG_RRR_FRAGMENT, Box::new(fragment));
-            let tagged = Value::Tag(TAG_SELF_DESCRIBED_CBOR, Box::new(tagged));
-            try_validate_with_cddl("cddl/fragment.cddl", tagged)
+        let encrypted = encrypted_fragment(EncryptionAlgorithm::Aes256GcmSiv.into());
+
+        validate_fragment(encrypted.clone()).unwrap();
+        validate_fragment(sign(encrypted.clone())).unwrap();
+        validate_fragment(sign(sign(encrypted))).unwrap_err();
+    }
+
+    #[test]
+    fn fragment_schema_rejects_unsupported_encryption_algorithms() {
+        let unsupported = Algorithm::Assigned(coset::iana::Algorithm::A256GCM);
+
+        validate_fragment(encrypted_fragment(unsupported)).unwrap_err();
+    }
+
+    #[test]
+    fn segment_schema_limits_file_tag_length() {
+        let validate = |length: usize| {
+            let mut segment = Segment::default();
+            let file_tag = vec![0; length].into_boxed_slice();
+            segment
+                .metadata
+                .insert_file_tag(FragmentFileTagBytes(file_tag.into()));
+            try_validate_with_cddl("cddl/segment.cddl", Value::serialized(&segment).unwrap())
         };
-        let encrypted = CoseEncrypt0Builder::new().ciphertext(vec![0; 16]).build();
-        let encrypted = Value::Tag(
+
+        validate(15).unwrap_err();
+        validate(16).unwrap();
+    }
+
+    #[proptest(cases = 1)]
+    fn registry_schema_limits_root_salt_length(mut config: RegistryConfig) {
+        let mut validate = |length: u64| {
+            let root_salt = RegistryConfigKdf::generate_random_root_salt(rand::rng(), Some(length));
+            config.kdf = RegistryConfigKdf::builder()
+                .with_algorithm(config.kdf.get_algorithm().clone())
+                .build(root_salt)
+                .unwrap();
+            try_validate_with_cddl("cddl/registry.cddl", Value::serialized(&config).unwrap())
+        };
+
+        validate(15).unwrap_err();
+        validate(16).unwrap();
+    }
+
+    fn encrypted_fragment(algorithm: Algorithm) -> Value {
+        let mut header = Header::default();
+        header.alg = Some(algorithm);
+        let encrypted = CoseEncrypt0Builder::new()
+            .protected(header)
+            .ciphertext(vec![0; 16])
+            .build();
+        Value::Tag(
             CoseEncrypt0::TAG,
             Box::new(encrypted.to_cbor_value().unwrap()),
-        );
+        )
+    }
 
-        validate(encrypted.clone()).unwrap();
-        validate(sign(encrypted.clone())).unwrap();
-        validate(sign(sign(encrypted))).unwrap_err();
+    fn validate_fragment(fragment: Value) -> Result<(), String> {
+        let tagged = Value::Tag(TAG_RRR_FRAGMENT, Box::new(fragment));
+        let tagged = Value::Tag(TAG_SELF_DESCRIBED_CBOR, Box::new(tagged));
+        try_validate_with_cddl("cddl/fragment.cddl", tagged)
     }
 }

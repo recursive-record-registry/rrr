@@ -15,10 +15,20 @@ RRR_FragmentUnsigned /= RRR_Segment
 ; … or be encrypted, …
 RRR_FragmentUnsigned /= #6.16(
     [
-        Headers,
-        ciphertext: bstr,  
+        protected: bstr .cbor RRR_FragmentEncryptedProtected,
+        unprotected: header_map,
+        ciphertext: bstr,
     ] .within COSE_Encrypt0
 ) .within COSE_Encrypt0_Tagged
+
+RRR_FragmentEncryptedProtected = {
+    1 ^=> RRR_EncryptionAlgorithm,
+    * label => values
+} .within header_map
+
+; AES-256-GCM-SIV, with a constant nonce of 12 zero bytes, which is not stored.
+; COSE has no registered identifier for it, so a value from the range for private use is used.
+RRR_EncryptionAlgorithm = -69173
 
 ; … and either of those may be cryptographically signed.
 RRR_FragmentUntagged = RRR_FragmentUnsigned / #6.98(

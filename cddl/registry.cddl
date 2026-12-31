@@ -17,7 +17,7 @@ RRR_Registry = {
         file_name_length_in_bytes: uint .ge 1,
         file_tag_length_in_bytes: uint .ge 16,
         record_salt_length_in_bytes: uint .ge 16,
-        root_salt: bstr, ; .size (16..1000), ; The upper bound is arbitrary TODO: not supported by cddl-rs
+        root_salt: bstr .size (16..1000), ; The upper bound is arbitrary.
     },
     verifying_keys: [ * RRR_VerifyingKey ],
 }
@@ -30,14 +30,11 @@ RRR_HashingAlgorithm_Argon2 = (
     argon2: {
         variant: "argon2d" / "argon2i" / "argon2id",
         ; Memory size in 1 KiB blocks. Between 8\*`p_cost` and (2^32)-1.
-        ; m_cost: 8...4294967296, ; Bug in cddl-rs' exclusive ranges
-        m_cost: 8..4294967295,
+        m_cost: 8...4294967296,
         ; Number of iterations. Between 1 and (2^32)-1.
-        ; t_cost: 1...4294967296, ; Bug in cddl-rs' exclusive ranges
-        t_cost: 1..4294967295,
+        t_cost: 1...4294967296,
         ; Degree of parallelism. Between 1 and (2^24)-1.
-        ; p_cost: 1...16777216, ; Bug in cddl-rs' exclusive ranges
-        p_cost: 1..16777215,
+        p_cost: 1...16777216,
         ; Passed to Argon2 as its secret input (`K` in RFC 9106). Not secret: it is part of the
         ; public registry config, so that anyone with the config can derive the correct keys.
         ? pepper: bstr / nil,
@@ -45,10 +42,10 @@ RRR_HashingAlgorithm_Argon2 = (
 )
 
 RRR_KdfAlgorithm = {
-    RRR_HashingAlgorithm_Hkdf
+    RRR_KdfAlgorithm_Hkdf
 }
 
-RRR_HashingAlgorithm_Hkdf = (
+RRR_KdfAlgorithm_Hkdf = (
     hkdf: {
         prf: "sha256" / "sha512",
     },

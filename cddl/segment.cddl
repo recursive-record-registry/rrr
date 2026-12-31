@@ -15,7 +15,7 @@ RRR_SegmentMetadata = {
 }
 
 RRR_SegmentMetadataRegistered = (
-    RRR_SegmentMetadataRegistered_file_tag ^=> bstr, ; .size (32..10000),
+    RRR_SegmentMetadataRegistered_file_tag ^=> bstr .size (16..10000), ; The upper bound is arbitrary.
     ? RRR_SegmentMetadataRegistered_last ^=> bool,
 )
 
