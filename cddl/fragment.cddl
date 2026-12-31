@@ -10,21 +10,21 @@
 RRR_Fragment = #6.55799(#6.1381126726(RRR_FragmentUntagged))
 
 ; The slice of a record may be stored in plaintext, …
-RRR_FragmentUntagged /= RRR_Segment
+RRR_FragmentUnsigned /= RRR_Segment
 
 ; … or be encrypted, …
-RRR_FragmentUntagged /= #6.16(
+RRR_FragmentUnsigned /= #6.16(
     [
         Headers,
         ciphertext: bstr,  
     ] .within COSE_Encrypt0
 ) .within COSE_Encrypt0_Tagged
 
-; … and be cryptographically signed.
-RRR_FragmentUntagged /= #6.98(
+; … and either of those may be cryptographically signed.
+RRR_FragmentUntagged = RRR_FragmentUnsigned / #6.98(
     [
         Headers,
-        payload: bstr .cbor RRR_FragmentUntagged,
+        payload: bstr .cbor RRR_FragmentUnsigned,
         signatures: [+ COSE_Signature]
     ] .within COSE_Sign
 ) .within COSE_Sign_Tagged

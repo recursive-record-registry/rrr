@@ -62,6 +62,12 @@ fn compile_cddl_files() {
 }
 
 fn validate_with_cddl(cddl_path: impl AsRef<Path>, cbor: Value) {
+    if let Err(message) = try_validate_with_cddl(cddl_path, cbor) {
+        panic!("{message}");
+    }
+}
+
+fn try_validate_with_cddl(cddl_path: impl AsRef<Path>, cbor: Value) -> Result<(), String> {
     let cddl_string = read_cddl_module(cddl_path);
     let cddl = CDDL::from_slice(cddl_string.as_bytes()).unwrap();
 
@@ -74,15 +80,15 @@ fn validate_with_cddl(cddl_path: impl AsRef<Path>, cbor: Value) {
     let mut cv = CBORValidator::new(&cddl, cbor.into(), None);
 
     match cv.validate() {
-        Ok(()) => (),
+        Ok(()) => Ok(()),
         Err(cddl::validator::cbor::Error::Validation(validation_errors)) => {
             let mut message = String::new();
             for (index, validation_error) in validation_errors.into_iter().enumerate() {
                 message += &format!("#{index}: {validation_error}\n");
             }
-            panic!("{message}");
+            Err(message)
         }
-        err @ Err(_) => err.unwrap(),
+        Err(error) => panic!("{error}"),
     }
 }
 
@@ -164,4 +170,76 @@ async fn verify_cddl_kdf_usage(kdf_usage: KdfUsage) {
 
     assert!(cbor.is_canonical(), "KDF usage is not in a canonical form");
     validate_with_cddl("cddl/kdf_usage.cddl", cbor);
+}
+
+/// Tests of individual schema rules, using data that this library does not generate by itself.
+mod schema_rules {
+    use super::try_validate_with_cddl;
+    use coset::{
+        AsCborValue, CborSerializable, CoseEncrypt0, CoseEncrypt0Builder, CoseSign,
+        CoseSignBuilder, CoseSignature, TaggedCborSerializable,
+    };
+    use rrr::{
+        cbor::{TAG_RRR_FRAGMENT, TAG_SELF_DESCRIBED_CBOR, Value},
+        record::Record,
+        registry::RegistryConfig,
+    };
+    use test_strategy::proptest;
+
+    #[test]
+    fn record_schema_allows_custom_metadata() {
+        let validate = |key: Value, value: Value| {
+            let mut record = Record::default();
+            record.metadata.insert(key, value);
+            try_validate_with_cddl("cddl/record.cddl", Value::serialized(&record).unwrap())
+        };
+
+        validate("title".into(), "value".into()).unwrap();
+        validate(1000.into(), Value::Array(vec![true.into()])).unwrap();
+        // Registered keys must still have values of the correct type.
+        validate(1.into(), "value".into()).unwrap_err();
+    }
+
+    #[proptest(cases = 1)]
+    fn registry_schema_requires_verifying_keys(config: RegistryConfig) {
+        let mut cbor = Value::serialized(&config).unwrap();
+        let Value::Tag(_, tagged) = &mut cbor else {
+            panic!("expected the self-described CBOR tag");
+        };
+        let Value::Tag(_, tagged) = &mut **tagged else {
+            panic!("expected the registry tag");
+        };
+        let fields = tagged.as_map_mut().unwrap();
+        let field_count = fields.len();
+
+        fields.retain(|(key, _)| key.as_text() != Some("verifying_keys"));
+        assert_eq!(fields.len(), field_count - 1);
+        assert!(cbor.deserialized::<RegistryConfig>().is_err());
+        try_validate_with_cddl("cddl/registry.cddl", cbor).unwrap_err();
+    }
+
+    #[test]
+    fn fragment_schema_rejects_nested_signatures() {
+        let sign = |payload: Value| {
+            let signed = CoseSignBuilder::new()
+                .payload(payload.to_vec().unwrap())
+                .add_signature(CoseSignature::default())
+                .build();
+            Value::Tag(CoseSign::TAG, Box::new(signed.to_cbor_value().unwrap()))
+        };
+        let validate = |fragment: Value| {
+            let tagged = Value::Tag(TAG_RRR_FRAGMENT, Box::new(fragment));
+            let tagged = Value::Tag(TAG_SELF_DESCRIBED_CBOR, Box::new(tagged));
+            try_validate_with_cddl("cddl/fragment.cddl", tagged)
+        };
+        let encrypted = CoseEncrypt0Builder::new().ciphertext(vec![0; 16]).build();
+        let encrypted = Value::Tag(
+            CoseEncrypt0::TAG,
+            Box::new(encrypted.to_cbor_value().unwrap()),
+        );
+
+        validate(encrypted.clone()).unwrap();
+        validate(sign(encrypted.clone())).unwrap();
+        validate(sign(sign(encrypted))).unwrap_err();
+    }
 }
